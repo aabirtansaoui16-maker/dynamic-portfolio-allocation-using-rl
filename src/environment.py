@@ -1,40 +1,54 @@
-
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
 
 class PortfolioEnv(gym.Env):
+    """
+    Environnement de gestion de portefeuille.
+
+    Deux réglages corrigent l'agent statique :
+    - return_scale : volatilité de chaque actif (calculée sur le TRAINING),
+      pour remettre les rendements à une échelle visible par l'agent ;
+    - rebalance_every : nombre de jours entre deux décisions
+      (1 = chaque jour, 5 = chaque semaine, 21 = chaque mois).
+
+    Avec les valeurs par défaut, le comportement est celui d'origine.
+    """
 
     def __init__(
         self,
         returns,
         initial_balance=10_000,
         transaction_cost=0.001,
-        risk_penalty=1.0
+        risk_penalty=1.0,
+        return_scale=None,      # NOUVEAU
+        rebalance_every=1       # NOUVEAU
     ):
         super().__init__()
 
         self.returns = returns.reset_index(drop=True)
+        self.data = self.returns.to_numpy(dtype=float)
         self.n_assets = returns.shape[1]
         self.initial_balance = initial_balance
         self.transaction_cost = transaction_cost
         self.risk_penalty = risk_penalty
+        self.rebalance_every = rebalance_every
+
+        if return_scale is None:
+            self.return_scale = np.ones(self.n_assets)
+        else:
+            self.return_scale = np.asarray(return_scale, dtype=float)
 
         # Espace des actions : allocation entre les actifs
         self.action_space = spaces.Box(
-            low=0,
-            high=1,
-            shape=(self.n_assets,),
-            dtype=np.float32
+            low=0, high=1, shape=(self.n_assets,), dtype=np.float32
         )
 
-        # Observation : rendements précédents + poids actuels
+        # Observation : rendements récents + poids actuels
         self.observation_space = spaces.Box(
-            low=-np.inf,
-            high=np.inf,
-            shape=(self.n_assets * 2,),
-            dtype=np.float32
+            low=-np.inf, high=np.inf,
+            shape=(self.n_assets * 2,), dtype=np.float32
         )
 
         self.current_step = 0
@@ -43,20 +57,21 @@ class PortfolioEnv(gym.Env):
 
     def _get_observation(self):
 
-        # Rendements disponibles avant la journée courante
-        if self.current_step == 0:
+        # Uniquement les jours DÉJÀ passés (pas de données futures)
+        start = max(0, self.current_step - self.rebalance_every)
+        past = self.data[start:self.current_step]
+
+        if len(past) == 0:
             recent_returns = np.zeros(self.n_assets)
         else:
-            recent_returns = self.returns.iloc[
-                self.current_step - 1
-            ].values
+            # Rendement cumulé, divisé par la volatilité sur cette durée
+            recent_returns = past.sum(axis=0) / (
+                self.return_scale * np.sqrt(len(past))
+            )
 
-        observation = np.concatenate([
-            recent_returns,
-            self.weights
-        ])
-
-        return observation.astype(np.float32)
+        return np.concatenate(
+            [recent_returns, self.weights]
+        ).astype(np.float32)
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -65,14 +80,9 @@ class PortfolioEnv(gym.Env):
         self.balance = self.initial_balance
         self.weights = np.ones(self.n_assets) / self.n_assets
 
-        observation = self._get_observation()
+        info = {"balance": self.balance, "weights": self.weights.copy()}
 
-        info = {
-            "balance": self.balance,
-            "weights": self.weights.copy()
-        }
-
-        return observation, info
+        return self._get_observation(), info
 
     def step(self, action):
 
@@ -84,63 +94,58 @@ class PortfolioEnv(gym.Env):
         else:
             new_weights = action / action.sum()
 
-        # Turnover et frais de transaction
-        turnover = 0.5 * np.sum(
-            np.abs(new_weights - self.weights)
-        )
-
+        # Frais : payés une seule fois, au moment de la décision
+        turnover = 0.5 * np.sum(np.abs(new_weights - self.weights))
         transaction_fees = turnover * self.transaction_cost
 
-        # Rendements du jour courant
-        asset_returns = self.returns.iloc[
-            self.current_step
-        ].values
+        self.weights = new_weights
+        reward = 0.0
+        daily_returns = []
 
-        # Rendement du portefeuille avant frais
-        portfolio_return = np.dot(
-            new_weights,
-            asset_returns
-        )
+        # On garde l'allocation jusqu'à la prochaine décision
+        end = min(self.current_step + self.rebalance_every, len(self.data))
 
-        # Rendement net après frais
-        net_return = (
-            (1 - transaction_fees) * (1 + portfolio_return) - 1
-        )
+        for day in range(self.current_step, end):
 
-        # Mise à jour du capital
-        self.balance *= (1 + net_return)
+            asset_returns = self.data[day]
+            net_return = np.dot(self.weights, asset_returns)
 
-        # Calcul de la récompense
-        reward = (
-            np.log(1 + net_return)
-            - self.risk_penalty * (net_return ** 2)
-        )
+            if day == self.current_step:
+                net_return = (1 - transaction_fees) * (1 + net_return) - 1
 
-        # Mise à jour des poids après les rendements
-        updated_weights = new_weights * (1 + asset_returns)
+            self.balance *= (1 + net_return)
+            daily_returns.append(net_return)
 
-        self.weights = updated_weights / updated_weights.sum()
+            # Récompense : gain moins pénalité de risque
+            reward += (
+                np.log(1 + net_return)
+                - self.risk_penalty * net_return ** 2
+            )
 
-        # Passage au jour suivant
-        self.current_step += 1
+            # Les poids dérivent avec les prix
+            drifted = self.weights * (1 + asset_returns)
+            self.weights = drifted / drifted.sum()
 
-        terminated = self.current_step >= len(self.returns)
-        truncated = False
+        self.current_step = end
+
+        terminated = self.current_step >= len(self.data)
 
         if terminated:
-            observation = np.zeros(
-                self.n_assets * 2,
-                dtype=np.float32
-            )
+            observation = np.zeros(self.n_assets * 2, dtype=np.float32)
         else:
             observation = self._get_observation()
 
         info = {
             "balance": self.balance,
             "weights": self.weights.copy(),
-            "portfolio_return": net_return,
+            "target_weights": new_weights.copy(),
+            "daily_returns": daily_returns,
+            "portfolio_return": np.prod(1 + np.array(daily_returns)) - 1,
             "transaction_fees": transaction_fees,
             "turnover": turnover
         }
 
-        return observation, reward, terminated, truncated, info
+        return (
+            observation, float(reward),
+            terminated, False, info
+        )
