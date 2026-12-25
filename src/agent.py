@@ -18,8 +18,8 @@ def create_agent(env, seed=42):
         n_epochs=10,
 
         # Paramètres de la politique
-        gamma=0.99,
-        gae_lambda=0.95,
+        gamma=0.81,
+        gae_lambda=0.34,
         clip_range=0.2,
         ent_coef=0.01,
 
