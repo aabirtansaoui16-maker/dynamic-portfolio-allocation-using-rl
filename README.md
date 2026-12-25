@@ -167,7 +167,9 @@ The experiments also highlight the importance of evaluating both returns and ris
 ## 11. Authors
 
 Academic project – ENSIAS
-TANSAOUI Aabir
+
+
+TANSAOUI Aabir &
 ICHI Imane
 
 **Topic:** Dynamic Portfolio Allocation Using Reinforcement Learning
